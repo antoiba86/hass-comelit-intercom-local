@@ -119,8 +119,6 @@ class IconaBridgeClient:
         """Send raw bytes to the device."""
         if not self._writer:
             raise ConnectionComelitError("Not connected")
-        if is_verbose_logging():
-            _LOGGER.debug(f"Writing {len(data)} bytes: {data.hex(' ')}")
         self._writer.write(data)
         try:
             await self._writer.drain()

@@ -88,16 +88,19 @@ class ComelitDoorbellCard extends HTMLElement {
     const entity = this._hass.states[this._config.doorbell_entity];
     if (!entity) return;
 
-    const lastChanged = entity.last_changed;
-    if (lastChanged === this._lastEventTs) return;
-    this._lastEventTs = lastChanged;
+    // An HA event entity's state is the ISO timestamp of its last event;
+    // the event type lives in the `event_type` attribute.
+    const eventTs = entity.state;
+    if (eventTs === this._lastEventTs) return;
+    this._lastEventTs = eventTs;
 
-    if (entity.state !== "doorbell_ring") return;
+    if (entity.attributes?.event_type !== "ring") return;
 
-    // Ignore stale events (older than dismiss_after) — e.g. on HA restart
+    // Ignore stale events (older than dismiss_after) — e.g. on HA restart.
+    // Also drops "unknown" / "unavailable", which do not parse as a date.
     const dismissMs = (this._config.dismiss_after ?? 30) * 1000;
-    const age = Date.now() - new Date(lastChanged).getTime();
-    if (age > dismissMs) return;
+    const age = Date.now() - new Date(eventTs).getTime();
+    if (!Number.isFinite(age) || age > dismissMs) return;
 
     if (this._state !== "answered") this._showRinging();
   }

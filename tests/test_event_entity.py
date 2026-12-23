@@ -46,6 +46,7 @@ class TestDoorbellEventMeta:
 
         assert "ring" in EVENT_TYPES
         assert "missed_call" in EVENT_TYPES
+        assert "door_opened" in EVENT_TYPES
 
     def test_device_info_returns_dict(self):
         entity = _make_entity()
@@ -74,9 +75,16 @@ class TestOnPush:
         assert len(entity._events) == 1
         assert entity._events[0]["event_type"] == "missed_call"
 
-    def test_unknown_event_type_ignored(self):
+    def test_door_opened_triggers_event(self):
         entity = _make_entity()
         entity._on_push(_push_event("door_opened"))
+
+        assert len(entity._events) == 1
+        assert entity._events[0]["event_type"] == "door_opened"
+
+    def test_unknown_event_type_ignored(self):
+        entity = _make_entity()
+        entity._on_push(_push_event("not_a_real_event"))
 
         assert len(entity._events) == 0
 

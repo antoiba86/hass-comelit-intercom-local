@@ -8,29 +8,33 @@ Home Assistant custom component for the **Comelit 6701W** WiFi video intercom. C
 
 ```
 custom_components/comelit_intercom_local/
-  __init__.py        — HA integration setup; registers both card JS static paths + Lovelace resources
-  config_flow.py     — UI config flow with auto token extraction + options flow (enable_notifications)
-  coordinator.py     — DataUpdateCoordinator; owns shared TCP client, RTSP server, video session, VIP listener, keepalive loop
-  button.py          — Door open + Start/Stop video button entities; door button stops video after 10s delay
-  camera.py          — Camera entity; is_streaming property; stop-video + state-change callbacks
-  event.py           — Doorbell ring / missed call event entities
+  __init__.py        — HA integration setup; registers both card JS static paths + Lovelace resources; applies the verbose_logging option
+  config_flow.py     — UI config flow with auto token extraction + options flow (enable_notifications, verbose_logging)
+  coordinator.py     — DataUpdateCoordinator; owns shared TCP client, CTPP/CSPB channel open, RTSP server, video session, VIP listener, keepalive loop
+  binary_sensor.py   — Diagnostic "Notification Service" sensor (on while the VIP listener is running)
+  button.py          — Door open + Start/Stop video + Restart Notifications button entities; door button stops video after 10s delay
+  camera.py          — Intercom camera entity (is_streaming, gated stream_source, placeholder snapshot) + RTSP camera entities from device config
+  event.py           — Doorbell event entity (`ring` / `missed_call` / `door_opened`)
+  diagnostics.py     — Config entry diagnostics (token/password redacted)
+  placeholder.py     — Placeholder JPEG returned by the camera when no video is active
   protocol.py        — Wire protocol: 8-byte header, message types, binary payloads
-  channels.py        — Channel definitions (UAUT, UCFG, CTPP, PUSH)
-  client.py          — AsyncIO TCP client for ICONA Bridge; TCP keepalives; 120s read timeout
+  channels.py        — Channel definitions (ChannelType, ViperMessageId, Channel state)
+  client.py          — AsyncIO TCP client for ICONA Bridge; TCP keepalives; 45s idle timeout (IDLE_TIMEOUT), 30s response timeout (READ_TIMEOUT)
   auth.py            — Authentication flow (UAUT channel)
   token.py           — Token extraction from device HTTP backup endpoint
   config_reader.py   — Device configuration retrieval (UCFG channel)
-  ctpp.py            — Shared CTPP init/handshake sequence (ctpp_init_sequence); used by door, video, VIP listener
-  door.py            — Door open: open_door_fast (reuse open CTPP) + open_door_standalone (transient channel)
-  push.py            — Push notification listener (PUSH channel); send_push_keepalive
-  vip_listener.py    — Persistent VIP event listener on CTPP channel: doorbell_ring, door_opened, renewal ACK
+  ctpp.py            — Shared CTPP init/handshake sequence (ctpp_init_sequence); used by door, video, coordinator (for the VIP listener)
+  door.py            — Door open: single `open_door` entry point — reuses an open CTPP channel, otherwise opens a transient connection + CTPP channel
+  push.py            — PUSH channel registration (register_push) + send_push_keepalive
+  vip_listener.py    — VIP event listener on the coordinator-opened CTPP channel: ring, missed_call, door_opened, event/renewal ACKs
   camera_utils.py    — Camera/RTSP URL discovery
   video_call.py      — Video call signaling on shared client; owns/borrows CTPP; async_open_door_on_ctpp
   rtp_receiver.py    — UDP/TCP RTP receiver: H.264 FU-A→PyAV→JPEG + PCMA audio routing; IDR logging
-  rtsp_server.py     — Local RTSP server: H.264; RTCP Sender Reports; PLAY gating; disconnect_clients
+  rtsp_server.py     — Local RTSP server: H.264 (video-only SDP); RTCP Sender Reports; PLAY gating; disconnect_clients
   models.py          — Data models (Door, Camera, DeviceConfig, PushEvent)
   exceptions.py      — Custom exceptions
-  const.py           — Constants (domain, platforms, defaults)
+  const.py           — Constants (domain, option keys, default ports, video width/height/FPS) + verbose-logging flag
+  manifest.json, strings.json, translations/en.json, icons.json — HA metadata
   www/
     comelit-intercom-card.js   — Custom Lovelace card (play-button UI, auto-stop on navigation)
     comelit-doorbell-card.js   — Doorbell notification card (ring alert, Answer/Dismiss, live stream)
@@ -38,22 +42,27 @@ custom_components/comelit_intercom_local/
 tests/
   test_protocol.py        — Unit tests for wire protocol
   test_client.py          — Unit tests for TCP client
+  test_auth.py            — Unit tests for authentication
+  test_token.py           — Unit tests for token extraction
   test_ctpp.py            — Unit tests for ctpp_init_sequence
-  test_door.py            — Unit tests for open_door_fast / open_door_standalone
+  test_door.py            — Unit tests for open_door (fast path + standalone path)
   test_rtp_receiver.py    — Unit tests for RTP receiver
   test_rtsp_server.py     — Unit tests for RTSP server
   test_video_call.py      — Unit tests for video call session
   test_video_signaling.py — Unit tests for video signaling protocol
+  test_video_flow_integration.py — Video flow against an in-process fake device (no real device needed)
   test_camera.py          — Unit tests for camera entity
   test_coordinator.py     — Unit tests for coordinator
-  test_vip_listener.py    — Unit tests for VIP event listener (39 tests)
-  test_event_entity.py    — Unit tests for doorbell event entity (14 tests)
+  test_vip_listener.py    — Unit tests for VIP event listener
+  test_event_entity.py    — Unit tests for doorbell event entity
   test_button.py          — Unit tests for button entities
   test_push.py            — Unit tests for push channel
-  test_integration.py     — Integration tests (requires real device)
-  conftest.py             — Shared fixtures
+  test_integration.py     — Integration tests (requires real device; skipped unless COMELIT_HOST is set)
+  test_rtsp_probe.py, test_video_minimal.py — Manual device scripts, not pytest tests (no test functions)
+  conftest.py             — Shared fixtures (stubs Home Assistant so tests run standalone)
 
-postman/             — Postman collection documenting HTTP + TCP requests
+protocol_reference_mnestrud_6701W.md — ICONA Bridge protocol reference (tracked)
+docs/                — Local-only notes, PCAPs and standalone scripts (gitignored — not in the repo)
 ```
 
 ## Setup & Development
@@ -66,12 +75,14 @@ postman/             — Postman collection documenting HTTP + TCP requests
 # Install dev dependencies
 uv pip install -e ".[dev]"
 
-# Run unit tests (no device needed)
-PYTHONPATH=. uv run python -m pytest tests/test_protocol.py tests/test_client.py tests/test_ctpp.py tests/test_door.py tests/test_rtp_receiver.py tests/test_rtsp_server.py tests/test_video_call.py tests/test_video_signaling.py tests/test_camera.py tests/test_coordinator.py tests/test_vip_listener.py tests/test_event_entity.py tests/test_button.py tests/test_push.py -v
+# Run unit tests (no device needed — test_integration.py auto-skips without COMELIT_HOST)
+PYTHONPATH=. uv run python -m pytest tests -q
 
 # Run integration tests (requires real device on LAN)
 COMELIT_HOST=192.168.1.111 COMELIT_TOKEN=<token> uv run python -m pytest tests/test_integration.py -v -s
 ```
+
+Lint/type checks run via pre-commit (`.pre-commit-config.yaml`): ruff (lint + format, 120-char lines) and mypy on `custom_components/`. Several ruff rules are deliberately ignored in `pyproject.toml` to avoid restyling the flow-protected files — don't "fix" those.
 
 ## ICONA Bridge Protocol
 
@@ -85,8 +96,8 @@ All communication is raw TCP on port **64100**. Every message has an 8-byte head
 
 1. **UAUT** — Authentication: open channel → send JSON access request with token → expect code 200
 2. **UCFG** — Configuration: request config → parse doors, cameras, apt_address
-3. **PUSH** — Notifications: registers FCM token; also used as keepalive probe (re-send push-info every 90s — device ACKs with JSON, resetting the idle timer)
-4. **CTPP** — Persistent channel for VIP events (doorbell ring, door opened) and door control; shared across VIP listener, video session, and standalone door open (see Door Control below)
+3. **PUSH** — Notifications: registers FCM token; also used as keepalive probe (coordinator re-sends push-info every 30s — device ACKs with JSON, resetting the client's 45s idle timer)
+4. **CTPP** — Persistent channel for VIP events (doorbell ring, door opened) and door control; shared by the VIP listener, video session, and fast-path door open; the standalone door path uses its own transient connection (see Door Control below)
 5. **UDPM/RTPC** — Video call signaling (uses `trailing_byte=1`)
 
 ### Critical Protocol Rules
@@ -104,10 +115,14 @@ All entities use `_attr_has_entity_name = True`. The device name is derived from
 | Entity | Description |
 |--------|-------------|
 | `button.<name>_<door_name>` | Press to open door/gate; stops video 10s after if active |
-| `event.<name>_doorbell` | Fires `doorbell_ring` and `missed_call` events |
+| `event.<name>_doorbell` | Fires `ring`, `missed_call` and `door_opened` events (`doorbell_ring` was renamed to `ring`) |
 | `camera.<name>_live_feed` | Live video stream from intercom (`is_streaming` reflects session state) |
 | `button.<name>_start_video_feed` | Manually trigger video call |
 | `button.<name>_stop_video_feed` | Stop active video call |
+| `button.<name>_restart_notifications` | Diagnostic — restarts the VIP listener; unavailable when notifications are disabled |
+| `binary_sensor.<name>_notification_service` | Diagnostic — `on` while the VIP listener is running; unavailable when notifications are disabled |
+
+An HA event entity's **state is the ISO timestamp of the last event**; the type is in the `event_type` attribute. Automations and cards must trigger on any state change and check `attributes.event_type` — comparing the state to `"ring"` never matches. `event.py` forwards only the types listed in `EVENT_TYPES`.
 
 ### Entity ID Note
 
@@ -120,8 +135,8 @@ Entity IDs are persisted in HA's entity registry by `unique_id`. If upgrading fr
 Three code paths selected automatically by `coordinator.async_open_door`:
 
 **Path 1 — video active** (`video_call.py` — single message on existing CTPP channel):
-- PCAP-verified (`camera_feed_with_open_door_local.pcap`): the Android app sends a **single `0x1840/0x000D` message** on the video CTPP channel — no new channel, no 6-step sequence
-- `VideoCallSession.async_open_door_on_ctpp(our_addr, entrance_addr, relay_index)` — increments call counter under `_ctpp_lock`, sends `encode_door_open_during_video`
+- PCAP-verified (`camera_feed_with_open_door_local.pcap`, `notification+opendoorwhilevideo.pcap`): the Android app sends a **single `0x1840/0x000D` message** on the video CTPP channel — no new channel, no 6-step sequence
+- `VideoCallSession.async_open_door_on_ctpp(our_addr, entrance_addr, relay_index, apt_addr=...)` — increments call counter under `_ctpp_lock`, sends `encode_door_open_during_video`. Always pass `apt_addr` (the coordinator does)
 - Device ACKs with `0x1800/0x0000`; relay activates immediately
 - `relay_index` = `door.output_index`
 
@@ -129,55 +144,60 @@ Three code paths selected automatically by `coordinator.async_open_door`:
 ```
 [LE16 0x1840] [LE32 counter] [BE16 0x000D] [BE16 0x002D]
 [entrance_addr padded to 10 bytes] [LE32 relay_index] [4× 0xFF]
-[our_addr padded to 10 bytes] [entrance_addr padded to 10 bytes]
+[our_addr padded to 10 bytes] [apt_addr padded to 10 bytes]
 ```
+The trailing 10 bytes are `apt_addr` (apartment address **without** subaddress, e.g. `SB000006`), not `entrance_addr`. The first PCAP happened to have both equal, which masked the difference.
 
-**Path 2 — VIP listener active, no video** (`door.py` → `open_door_fast`):
-- Reuses the already-open CTPP channel; skips the init handshake entirely
-- Fires `encode_open_door` + `encode_open_door_confirm` twice (~30 ms total)
-- Used when notifications are enabled and no video is running
+Paths 2 and 3 both go through the single entry point `door.open_door(host, port, token, client, config, door)`, which checks `client.get_channel("CTPP")`:
 
-**Path 3 — no CTPP channel open** (`door.py` → `open_door_standalone`):
-- Opens a transient `CTPP_DOOR` channel with full `ctpp_init_sequence`
-- 6-step sequence: init → read 2 responses → ACK pair → open+confirm × 2 → close channel
-- Used when notifications are disabled
+**Path 2 — CTPP already open, no video** (fast path):
+- Notifications enabled → the coordinator opened CTPP for the VIP listener; `open_door` reuses that channel and skips the init handshake
+- Runs the per-door sequence (below) directly on it
+
+**Path 3 — no CTPP channel open** (standalone path):
+- Notifications disabled and no video running
+- Creates a **new, separate `IconaBridgeClient`** (new TCP connection), authenticates, opens a `CTPP` channel and runs `ctpp_init_sequence(..., timestamp=None, send_ack=False, response_timeout=2s)` — no ACK pair, legacy hardcoded init timestamp
+- Runs the per-door sequence, then removes the channel and disconnects the transient client
+
+**Per-door sequence** (`_open_door_on_channel`):
+- Regular door: `OPEN_DOOR` + `OPEN_DOOR_CONFIRM` → `encode_door_init` → drain 2 responses (2s timeout each) → `OPEN_DOOR` + `OPEN_DOOR_CONFIRM`
+- Actuator (`door.is_actuator`): `encode_actuator_init` → drain 2 responses → `encode_actuator_open` (open, then confirm)
 
 **`ctpp_init_sequence` (shared via `ctpp.py`):**
 1. Send `encode_ctpp_init` (apt_addr, apt_sub, timestamp)
 2. Drain up to 2 responses (optional, device may not reply)
-3. Send ACK pair: `encode_call_response_ack` with prefix `0x1800` then `0x1820`, timestamp `= init_ts + 0x01010000`
+3. If `send_ack=True` (default): send ACK pair `encode_call_response_ack` with prefix `0x1800` then `0x1820`, timestamp `= init_ts + 0x01000000` (`_VIP_ACK_TS_INCR` — only the high sub-counter increments). The standalone door path passes `send_ack=False`. (`0x01010000` is `_CTR_INCR_BOTH` in `video_call.py`, a different counter step used inside the call phase.)
 
 ## Video Streaming
 
 - `video_call.py` handles TCP signaling on the **shared coordinator client**: reuses open CTPP when VIP listener is active (skips init), opens its own if not (`_owns_ctpp = True`)
 - `rtp_receiver.py` handles UDP reception: ICONA header → RTP → H.264 FU-A → PyAV decode → JPEG; NAL queue carries `(rtp_ts, nal_bytes)` tuples; logs IDR keyframe intervals for freeze diagnosis
 - `rtsp_server.py` serves H.264 over local RTSP (TCP interleaved); monotonic timestamps rebased across calls
-- Video config sends resolution 800×480 at 25 FPS
+- Video config sends resolution 800×480 at 16 FPS (`VIDEO_WIDTH` / `VIDEO_HEIGHT` / `VIDEO_FPS` in `const.py`)
 - Video does **not** auto-start on doorbell ring — user controls via button, Lovelace card, or automation
 - VIP listener is paused (`stop_task()`) before video starts so the session can own the CTPP channel; restarted in `async_stop_video` via `_ensure_vip_listener()`
-- **Persistent RTSP server** owned by coordinator — started at HA setup, never stopped between calls; `stream_source()` always returns a valid URL
-- **`_video_ready_event`** (asyncio.Event) gates both `stream_source()` and the RTSP `PLAY` handler — clients stall inside PLAY during the CTPP handshake instead of erroring on an empty stream and triggering a 10s HA backoff
+- **Persistent RTSP server** owned by coordinator — started at HA setup, never stopped between calls. `stream_source()` is gated: it returns the RTSP URL only when a session is active (or becomes ready within 5s), otherwise `None`; snapshots fall back to `PLACEHOLDER_JPEG`
+- **`_video_ready_event`** (asyncio.Event) gates `stream_source()`; the RTSP `PLAY` handler is gated separately by `mark_ready()` / `mark_not_ready()` — clients stall inside PLAY during the CTPP handshake instead of erroring on an empty stream and triggering a 10s HA backoff
+- The session is published (`_video_session` set, event fired) only **after** `session.start()` passes its readiness gate (first real NAL queued, up to `VIDEO_READY_TIMEOUT` = 6s)
 - **`_video_start_lock`** (asyncio.Lock) in coordinator prevents concurrent `async_start_video` calls
 - **`disconnect_clients()`** on new session start — forces go2rtc to re-`DESCRIBE` against a stream with video already flowing (avoids 20+ s delay for go2rtc to detect a new video track on an existing connection)
 - **RTCP Sender Reports** — periodic (5s) SR packets with NTP/RTP timestamp pairs; fixes "no reference clock" delays in VLC, go2rtc and browsers
 - **`is_streaming` property** on camera entity — reflects active session state so HA frontend correctly shows "streaming" vs "idle" and go2rtc attaches via WebRTC on the first session
-- **Inline re-establishment** on CALL_END (~30s): ACK → refresh RTPC_LINK → VIDEO_CONFIG_RESP — no TCP reconnect, video is uninterrupted
+- **Inline re-establishment** on CALL_END (`0x1840/0x0003`, ~30s lease or door-open triggered) in `_inline_reestablish`: ACK CALL_END → `ctpp_init_sequence` → new call_init + codec exchange → RTPC_LINK + VIDEO_CONFIG (reusing the existing RTPC channels) → ACK device RTPC link → `0x1840/0x0000` → renewal peer `0x1860/0x0070` — no TCP reconnect, video is uninterrupted. If it fails, the session calls `on_call_end` and the coordinator does a full restart (`_auto_restart_video`), unless the user stopped video
+- Sessions auto-timeout after `VIDEO_SESSION_TIMEOUT` = 120s (`auto_timeout=True`); the timeout callback also routes to the coordinator's auto-restart
+- Video channels (CTPP, CSPB, UDPM, RTPC, RTPC2) are opened with `ChannelType.UAUT` (type 7), matching the Android app
 - Video falls back to TCP transport (RTPC2) if UDP is blocked by NAT/firewall
 
 ## Audio Streaming
 
-- Audio does **NOT** start automatically — device requires an explicit "answer" sequence after video starts
-- **Answer sequence** (sent as background task after video is flowing, non-fatal):
-  1. `encode_answer_video_reconfig` — prefix `0x183C`, resends 800×480 @ 25fps
-  2. `encode_answer_peer` — prefix `0x1830` (or `0x1860` for renewal), action `0x70`, signature: `(caller, entrance_addr, timestamp, renewal=False)`
-  3. `encode_answer_config_ack` — prefix `0x180C`, action `0x000E`
-- Device responds by opening a new RTPC channel; audio flows ~3.5s later
-- **Audio codec: PCMA G.711 A-law, PT=8, 20ms frames (160 bytes/frame)**
-- Audio arrives on same UDP port as video, distinguished by RTP payload type (PT=8)
+**Status on `main`: audio is not delivered.** The RTSP server advertises a video-only SDP and its audio feed loop is not started.
+
+- Device-verified (2026-05-30): on HA-initiated (outbound) calls the 6701W opens an audio RTPC channel but sends **zero PCMA** on any transport. Audio is bound to the genuine **inbound-answer** path (visitor rings, client answers). That flow is implemented on branch `feat/inbound-answer-audio-flow`, not merged to `main`
+- **Answer step** (background task after video is flowing, non-fatal): a single `encode_answer_peer` — prefix `0x1840`, action `0x0070`, signature `(caller, entrance_addr, timestamp, renewal=False)`. At each renewal `_inline_reestablish` sends the renewal variant (prefix `0x1860`, `renewal=True`)
+- `encode_answer_video_reconfig`, `encode_answer_config_ack` (both prefix `0x1840`) and `encode_hangup` (prefix `0x1830`, action `0x2D` + entrance address) exist in `protocol.py` but are **not called** on `main`
+- **Audio codec: PCMA G.711 A-law, PT=8, 20ms frames (160 bytes/frame)** — `rtp_receiver.py` distinguishes it from video by RTP payload type on the same UDP port
 - Silent PCMA keepalive is **disabled** — it was ticking the 8 kHz audio clock ~50× too slowly, causing HLS/WebRTC stutters
-- **Hangup:** `encode_hangup` in `protocol.py`, action `0x2d` + entrance address
-- See `docs/audio_protocol_findings_2026_03_22.md` for protocol analysis
-- See `docs/implementation_state_2026_03_25.md` for full implementation notes
+- Local-only notes (in gitignored `docs/`): `inbound_answer_audio_implementation_2026_05_30.md`, `two_way_audio_feature_plan.md`
 
 ## Testing Device
 
@@ -216,6 +236,10 @@ Both cards are automatically registered on HA startup via `StaticPathConfig` (HA
 
 ## HA Debug Logging
 
+Debug output is controlled by the **Verbose logging** integration option (Settings → Devices & Services → Configure), not by `logger:` YAML alone. On entry setup `_apply_log_levels` sets the `custom_components.comelit_intercom_local` logger to `DEBUG` when the option is on and `WARNING` when off, overriding the YAML level; most debug/info calls are additionally wrapped in `if is_verbose_logging():`.
+
+A `logger:` YAML entry like the one below is therefore neither sufficient nor required — the level it sets is overwritten on every entry setup/reload:
+
 ```yaml
 logger:
   default: info
@@ -248,6 +272,7 @@ The **video feed flow** and the **door opening flow** are the two verified, work
 - Compact JSON serialization (`separators=(",",":")`) for all messages to device
 - Exceptions defined in `exceptions.py` — use these rather than generic exceptions
 - pytest with `asyncio_mode = "auto"` — async test functions work without decorator
+- Gate debug/info logging behind `if is_verbose_logging():` (from `const.py`); warnings and errors are logged unconditionally
 
 ## Device Behavior & Quirks (from GRDW reverse-engineering)
 
@@ -294,12 +319,14 @@ The `get-configuration` response includes:
 ### VIP Event Listener
 
 - The PUSH channel only registers an FCM token — actual call events (doorbell ring, door opened) arrive as binary messages on the persistent CTPP channel
-- `VipEventListener` opens `CTPP_VIP` + `CSPB_VIP` at startup, runs `ctpp_init_sequence`, and listens in a background task
-- The device sends `0x1860/0x0010` **only at CTPP init**, not periodically; the listener responds with an ACK pair (`0x1800` + `0x1820`) as part of the handshake. (Earlier versions of this doc incorrectly described it as a periodic renewal signal.)
-- Action codes: `0x18C0` (call init) and `0x1860/0x0001` (IN_ALERTING) → `doorbell_ring`; `0x1860/0x0003` (caller-dependent): entrance caller (e.g. `SB100001`) → `door_opened`, apartment caller (e.g. `SB000006`) → post-ring FSM transition (suppressed, was a false-positive)
+- The **coordinator** (`_open_ctpp_channels`) opens the `CTPP` + `CSPB` channels at setup/reconnect and runs `ctpp_init_sequence`; `VipEventListener.start()` only attaches to the existing `CTPP` channel and listens in a background task (it raises if the channel isn't open). Channel names are plain `CTPP` / `CSPB` — there are no `CTPP_VIP` / `CTPP_DOOR` names
+- The device sends `0x1860/0x0010` **only at CTPP init**, not periodically; the ACK pair (`0x1800` + `0x1820`, timestamp `init_ts + 0x01000000`) is sent by `ctpp_init_sequence` as part of the handshake, and the listener replies with the same pair if it ever sees one later. (Earlier versions of this doc incorrectly described it as a periodic renewal signal.)
+- Other device events (`0x18C0`, `0x1840`, `0x1860`) get a single `0x1800` ACK whose timestamp is derived from the device's timestamp (`_derive_event_ack_ts`) — except `0x1860/0x0003`, which is intentionally not ACKed
+- Action codes: `0x18C0` (call init) and `0x1860/0x0001` (IN_ALERTING) → `ring`; `0x1840/0x0000` → `missed_call`; `0x1860/0x0003` (caller-dependent): entrance caller (e.g. `SB100001`) → `door_opened`, apartment caller (e.g. `SB000006`) → post-ring FSM transition (suppressed, was a false-positive)
 - Events are deduplicated within a 10s window to suppress device retransmissions
 - VIP listener is paused during video and restarted in a `finally` block in `async_stop_video` so teardown exceptions can't leave the listener permanently paused
-- Device disconnects are normal (random 35 s to 30+ min intervals), all clean FINs, reconnects in ~300-500 ms; `ECONNREFUSED` on rapid reconnect is handled by a brief retry loop in `_reconnect` (4 attempts, ≤1.15 s total)
+- Device disconnects are normal (random 35 s to 30+ min intervals), all clean FINs, reconnects in ~300-500 ms; `ECONNREFUSED` on rapid reconnect is handled by a brief retry loop in `_reconnect` (4 attempts, 0.3 s apart)
+- Dead-connection detection: the client marks the connection dead after 45s without data (`IDLE_TIMEOUT`); the disconnect callback triggers an immediate coordinator refresh → `_reconnect`, with the 30s `UPDATE_INTERVAL` health check as a backstop
 
 ### Door Control
 

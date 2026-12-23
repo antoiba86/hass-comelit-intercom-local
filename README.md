@@ -99,6 +99,8 @@ Event types fired on `event.comelit_intercom_doorbell`:
 | `missed_call` | The ring was not answered and the call timed out |
 | `door_opened` | The entrance door was opened (e.g. by another resident) |
 
+The state of an event entity is the **timestamp** of its last event, not the event type — the type is in the `event_type` attribute. Trigger on any state change and check the attribute in a condition (a trigger with `to: "ring"` never fires).
+
 **Basic notification:**
 
 ```yaml
@@ -107,8 +109,13 @@ mode: single
 triggers:
   - platform: state
     entity_id: event.comelit_intercom_doorbell
-    to: "ring"
-conditions: []
+    not_from: unavailable
+    not_to: unavailable
+conditions:
+  - condition: state
+    entity_id: event.comelit_intercom_doorbell
+    attribute: event_type
+    state: ring
 actions:
   - action: notify.mobile_app_your_phone
     data:
@@ -124,8 +131,13 @@ mode: single
 triggers:
   - platform: state
     entity_id: event.comelit_intercom_doorbell
-    to: "ring"
-conditions: []
+    not_from: unavailable
+    not_to: unavailable
+conditions:
+  - condition: state
+    entity_id: event.comelit_intercom_doorbell
+    attribute: event_type
+    state: ring
 actions:
   - action: notify.mobile_app_your_phone
     data:
@@ -148,8 +160,13 @@ mode: single
 triggers:
   - platform: state
     entity_id: event.comelit_intercom_doorbell
-    to: "ring"
-conditions: []
+    not_from: unavailable
+    not_to: unavailable
+conditions:
+  - condition: state
+    entity_id: event.comelit_intercom_doorbell
+    attribute: event_type
+    state: ring
 actions:
   - action: notify.mobile_app_your_phone
     data:
