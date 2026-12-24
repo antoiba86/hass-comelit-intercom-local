@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import struct
-from unittest.mock import AsyncMock, MagicMock, call
+import asyncio
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from custom_components.comelit_intercom_local.ctpp import (
     _VIP_ACK_TS_INCR,
     ctpp_init_sequence,
+    parse_registration_result,
 )
 
 
@@ -23,7 +25,13 @@ def _make_client(responses: list) -> MagicMock:
 
 class TestVipAckTsIncr:
     def test_value(self):
-        assert _VIP_ACK_TS_INCR == 0x01000000
+        assert _VIP_ACK_TS_INCR == 0x01010000
+
+    def test_matches_captured_app_registration(self):
+        """only_notifications.pcap: init [56 b9 f0 d1] is ACKed with [56 b9 f1 d2]."""
+        init_ts = int.from_bytes(bytes.fromhex("56b9f0d1"), "little")
+        ack_ts = (init_ts + _VIP_ACK_TS_INCR) & 0xFFFFFFFF
+        assert ack_ts.to_bytes(4, "little") == bytes.fromhex("56b9f1d2")
 
 
 class TestCtppInitSequence:
@@ -205,3 +213,70 @@ class TestCtppInitSequence:
 
         # 1 init + 2 ACKs = exactly 3; no extra ACK pair from ctpp_init_sequence
         assert len(sent) == 3
+
+
+def _register_result(status: int = 0) -> bytes:
+    """REGISTER result as captured in only_notifications.pcap (frame 88)."""
+    return (
+        bytes.fromhex("6018d6b9d1f10010004112c9")
+        + b"SB0000062\x00"
+        + bytes([status, 0])
+        + b"\xff\xff\xff\xff"
+        + b"SB000006\x00SB0000062\x00\x00"
+    )
+
+
+_INIT_ACK = bytes.fromhex("0018d6b9d1f10000ffffffff") + b"SB000006\x00SB0000062\x00\x00"
+_RING = bytes.fromhex("c0186400d86a00290001") + b"SB100001\x00\x00SB000006\x00\x00"
+
+
+class TestRegistrationResult:
+    def test_parses_captured_result(self):
+        data = _register_result()
+        assert len(data) == 48  # same size as on the wire
+        assert parse_registration_result(data) == (0xC912, 0)
+
+    def test_parses_refusal_status(self):
+        assert parse_registration_result(_register_result(status=5)) == (0xC912, 5)
+
+    @pytest.mark.parametrize("data", [b"", _INIT_ACK, _RING, _register_result()[:22]])
+    def test_other_messages_are_not_results(self, data):
+        assert parse_registration_result(data) is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("responses", "expected"),
+        [
+            ([_INIT_ACK, _register_result()], True),
+            ([_INIT_ACK, _register_result(status=1)], False),
+            ([_INIT_ACK, None], None),
+        ],
+    )
+    async def test_sequence_reports_result(self, responses, expected):
+        client = _make_client(responses)
+        result = await ctpp_init_sequence(client, MagicMock(), "SB000006", 2, "SB0000062", 0xD1F0B956)
+        assert result is expected
+
+    @pytest.mark.asyncio
+    async def test_ring_during_handshake_is_kept(self):
+        """The app capture has a ring between the init ACK and the result."""
+        client = _make_client([_INIT_ACK, _RING, _register_result()])
+        channel = MagicMock()
+        channel.response_queue = asyncio.Queue()
+
+        accepted = await ctpp_init_sequence(client, channel, "SB000006", 2, "SB0000062", 0xD1F0B956, keep_rings=True)
+
+        assert accepted is True
+        assert channel.response_queue.get_nowait() == _RING
+
+    @pytest.mark.asyncio
+    async def test_door_and_video_still_read_exactly_two(self):
+        """Without keep_rings (door.py, video_call.py) nothing changes."""
+        client = _make_client([_INIT_ACK, _RING, _register_result()])
+        channel = MagicMock()
+        channel.response_queue = asyncio.Queue()
+
+        await ctpp_init_sequence(client, channel, "SB000006", 2, "SB0000062", 0xD1F0B956)
+
+        assert client.read_response.await_count == 2
+        assert channel.response_queue.empty()

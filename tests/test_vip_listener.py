@@ -303,15 +303,14 @@ class TestHandleVipEvent:
 
         cb.assert_not_called()
 
-    def test_video_event_action_zero_fires_missed_call(self):
-        """0x1840/0x0000 = call ended unanswered = missed_call."""
+    def test_idle_keepalive_does_not_fire_missed_call(self):
+        """0x1840/0x0000 is an idle keepalive, sent ~20 s into a ring."""
         cb = MagicMock()
         listener = _make_listener(cb)
 
         listener._handle_vip_event(self._msg(PREFIX_VIDEO_EVENT, 0x0000))
 
-        cb.assert_called_once()
-        assert cb.call_args[0][0].event_type == "missed_call"
+        cb.assert_not_called()
 
     def test_prefix_event_with_nonzero_action_does_not_fire(self):
         """0x1840 events with non-zero action are call-related internals, not user-visible."""
@@ -432,7 +431,7 @@ class TestProcessMessage:
 
     @pytest.mark.asyncio
     async def test_renewal_ack_uses_init_ts_plus_ctr_incr(self):
-        """Renewal ACK timestamp must be init_ts + _VIP_ACK_TS_INCR (0x01000000) — PCAP-verified.
+        """Renewal ACK timestamp must be init_ts + _VIP_ACK_TS_INCR (0x01010000) — PCAP-verified.
 
         The client derives outgoing ACK timestamps from its OWN init_ts, not
         from the device's renewal timestamp. Using the device ts causes the
@@ -455,7 +454,7 @@ class TestProcessMessage:
         await listener._process_message(data)
 
         assert len(sent_payloads) == 2
-        expected_ts = (init_ts + 0x01000000) & 0xFFFFFFFF
+        expected_ts = (init_ts + 0x01010000) & 0xFFFFFFFF
         for payload in sent_payloads:
             actual_ts = struct.unpack_from("<I", payload, 2)[0]
             assert actual_ts == expected_ts
@@ -513,18 +512,15 @@ class TestListenLoop:
         listener = _make_listener(cb)
         listener._running = True
 
-        data = _make_ctpp_msg(PREFIX_VIP_EVENT, 0, ACTION_IN_ALERTING, flags=0)
-
-        async def _stop_after_one():
-            # Let the loop run one iteration, then stop it
-            await asyncio.sleep(0)
+        def _stop_after_one(_event):
             listener._running = False
 
+        cb.side_effect = _stop_after_one
+
+        data = _make_ctpp_msg(PREFIX_VIP_EVENT, 0, ACTION_IN_ALERTING, flags=0)
+
         await listener._channel.response_queue.put(data)
-        await asyncio.gather(
-            listener._listen_loop(),
-            _stop_after_one(),
-        )
+        await listener._listen_loop()
 
         cb.assert_called_once()
         assert cb.call_args[0][0].event_type == "ring"
@@ -678,3 +674,133 @@ class TestDeriveEventAckTs:
         dev_ts = int.from_bytes(b"\x00\x00\xff\x00", "little")
         ack = _derive_event_ack_ts(dev_ts)
         assert ack.to_bytes(4, "little") == b"\x80\x00\x00\x00"
+
+
+# ---------------------------------------------------------------------------
+# missed_call — RELEASE on the ring's own connection
+# ---------------------------------------------------------------------------
+
+
+class TestMissedCall:
+    """Timestamps from only_notifications.pcap: ring [64 00 d8 6a], release [64 00 da 6f]."""
+
+    RING_TS = int.from_bytes(bytes.fromhex("6400d86a"), "little")
+    RELEASE_TS = int.from_bytes(bytes.fromhex("6400da6f"), "little")
+    OTHER_TS = int.from_bytes(bytes.fromhex("6500da6f"), "little")
+
+    def _ring(self):
+        return _make_ctpp_msg(PREFIX_CALL_INIT, self.RING_TS, 0x0029, flags=1, addresses=["SB000006", "SB0000061"])
+
+    def _release(self, ts):
+        return _make_ctpp_msg(PREFIX_VIP_EVENT, ts, 0x0003, flags=0x000E, addresses=["SB000006", "SB0000061"])
+
+    def _keepalive(self):
+        return _make_ctpp_msg(PREFIX_VIDEO_EVENT, self.RING_TS, 0, addresses=["SB000006", "SB0000061"])
+
+    @pytest.mark.asyncio
+    async def test_ring_keepalive_release(self):
+        """Only the release ends the ring; the keepalive is ACKed but silent."""
+        cb = MagicMock()
+        listener = _make_listener(cb)
+
+        await listener._process_message(self._ring())
+        await listener._process_message(self._keepalive())
+        assert [c.args[0].event_type for c in cb.call_args_list] == ["ring"]
+        assert listener._client.send_binary.await_count == 2
+
+        await listener._process_message(self._release(self.RELEASE_TS))
+        assert [c.args[0].event_type for c in cb.call_args_list] == ["ring", "missed_call"]
+
+    @pytest.mark.asyncio
+    async def test_resent_release_fires_once(self):
+        cb = MagicMock()
+        listener = _make_listener(cb)
+        listener._dedup_window = 0.0
+
+        await listener._process_message(self._ring())
+        for _ in range(3):
+            await listener._process_message(self._release(self.RELEASE_TS))
+
+        assert [c.args[0].event_type for c in cb.call_args_list] == ["ring", "missed_call"]
+
+    @pytest.mark.asyncio
+    async def test_release_of_another_call_is_ignored(self):
+        cb = MagicMock()
+        listener = _make_listener(cb)
+
+        await listener._process_message(self._ring())
+        await listener._process_message(self._release(self.OTHER_TS))
+
+        assert [c.args[0].event_type for c in cb.call_args_list] == ["ring"]
+
+
+# ---------------------------------------------------------------------------
+# renew_registration
+# ---------------------------------------------------------------------------
+
+
+class TestRenewRegistration:
+    """Runs the real listen loop against a device that answers the REGISTER."""
+
+    @staticmethod
+    def _answer(init: bytes, status: int = 0, reg_id: bytes | None = None) -> bytes:
+        ts = bytes([init[2] ^ 0x80, init[3], init[5], (init[4] + 1) & 0xFF])
+        return (
+            b"\x60\x18"
+            + ts
+            + b"\x00\x10\x00\x41"
+            + (reg_id or init[10:12])
+            + b"SB0000061\x00"
+            + bytes([status, 0])
+            + b"\xff\xff\xff\xffSB000006\x00SB0000061\x00\x00"
+        )
+
+    async def _renew(self, make_answer, timeout=2.0):
+        listener = _make_listener(init_ts=0x12000000)
+        listener._client.get_channel = MagicMock(return_value=listener._channel)
+        sent: list[bytes] = []
+
+        async def send(_channel, payload):
+            sent.append(payload)
+            if payload[:2] == b"\xc0\x18" and (answer := make_answer(payload)):
+                listener._channel.response_queue.put_nowait(answer)
+
+        listener._client.send_binary = AsyncMock(side_effect=send)
+        await listener.start()
+        try:
+            return listener, sent, await listener.renew_registration(timeout)
+        finally:
+            await listener.stop()
+
+    @pytest.mark.asyncio
+    async def test_accepted_and_acknowledged(self):
+        listener, sent, accepted = await self._renew(self._answer)
+
+        assert accepted is True
+        init, ack, confirm = sent
+        new_ts = struct.unpack_from("<I", init, 2)[0]
+        assert new_ts == listener.init_ts != 0x12000000
+        assert (ack[:2], confirm[:2]) == (b"\x00\x18", b"\x20\x18")
+        for payload in (ack, confirm):
+            assert struct.unpack_from("<I", payload, 2)[0] == (new_ts + 0x01010000) & 0xFFFFFFFF
+        # Also equal to the ACK derived from the device's own message.
+        dev_ts = struct.unpack_from("<I", self._answer(init), 2)[0]
+        assert struct.unpack_from("<I", ack, 2)[0] == _derive_event_ack_ts(dev_ts)
+
+    @pytest.mark.asyncio
+    async def test_refused(self):
+        _, _, accepted = await self._renew(lambda init: self._answer(init, status=3))
+        assert accepted is False
+
+    @pytest.mark.asyncio
+    async def test_no_answer(self):
+        _, _, accepted = await self._renew(lambda init: None, timeout=0.05)
+        assert accepted is None
+
+    @pytest.mark.asyncio
+    async def test_result_of_another_registration_is_not_ours(self):
+        def answer(init):
+            return self._answer(init, reg_id=bytes([init[10] ^ 1, init[11]]))
+
+        _, _, accepted = await self._renew(answer, timeout=0.05)
+        assert accepted is None

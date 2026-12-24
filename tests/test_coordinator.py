@@ -50,6 +50,11 @@ def _make_coordinator(*, with_client: bool = False) -> ComelitLocalCoordinator:
     coordinator._on_video_state_change = {}
     coordinator._keepalive_task = None
     coordinator._ctpp_init_ts = 0
+    coordinator._registered_at = 0.0
+    coordinator._next_renewal = 0.0
+    coordinator._renewal_failures = 0
+    coordinator._renewal_lock = asyncio.Lock()
+    coordinator._on_vip_state_change = {}
     coordinator.logger = MagicMock()
     return coordinator
 
@@ -338,10 +343,12 @@ class TestCallbackRegistration:
 class TestAsyncOpenDoor:
     @pytest.mark.asyncio
     async def test_uses_video_session_when_active(self):
-        """async_open_door delegates to video session when one is active."""
+        """The door of the panel being viewed is opened on the video call."""
         coord = _make_coordinator(with_client=True)
         door = MagicMock()
         door.output_index = 0
+        door.is_actuator = False
+        door.apt_address = "SB100001"
 
         session = MagicMock()
         session.active = True
@@ -349,11 +356,33 @@ class TestAsyncOpenDoor:
         coord._video_session = session
         coord._config.apt_address = "SB000006"
         coord._config.apt_subaddress = 1
-        coord._config.caller_address = None
+        coord._config.caller_address = "SB100001"
 
         await coord.async_open_door(door)
 
         session.async_open_door_on_ctpp.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("address", "is_actuator"),
+        [("SBIO0255", True), ("SB100001", True), ("SB100002", False)],
+    )
+    async def test_other_doors_do_not_use_the_video_call(self, address, is_actuator):
+        """The in-call command opens the viewed panel's lock, whatever door was asked for."""
+        coord = _make_coordinator(with_client=True)
+        door = MagicMock(apt_address=address, is_actuator=is_actuator, output_index=1)
+        session = MagicMock(active=True, async_open_door_on_ctpp=AsyncMock())
+        coord._video_session = session
+        coord._config.caller_address = "SB100001"
+
+        with patch(
+            "custom_components.comelit_intercom_local.coordinator.open_door",
+            new_callable=AsyncMock,
+        ) as mock_open_door:
+            await coord.async_open_door(door)
+
+        session.async_open_door_on_ctpp.assert_not_awaited()
+        assert mock_open_door.await_args.args[-1] is door
 
     @pytest.mark.asyncio
     async def test_uses_open_door_when_no_video_session(self):
@@ -527,3 +556,160 @@ class TestReconnectRetry:
 
         # connect was called exactly once (no retry for auth failures)
         mock_client.connect.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Notifications survive a failed video start
+# ---------------------------------------------------------------------------
+
+
+class TestFailedVideoStart:
+    @pytest.mark.asyncio
+    async def test_listener_is_restored(self):
+        coord = _make_coordinator(with_client=True)
+        old_vip = MagicMock(stop_task=AsyncMock())
+        coord._vip_listener = old_vip
+        new_vip = MagicMock(start=AsyncMock())
+        states: list[bool] = []
+
+        async def on_change():
+            states.append(coord.vip_listener_active)
+
+        coord.add_vip_state_change_callback(on_change)
+        session = MagicMock(start=AsyncMock(side_effect=RuntimeError("no answer")))
+
+        with (
+            patch("custom_components.comelit_intercom_local.coordinator.VideoCallSession", return_value=session),
+            patch("custom_components.comelit_intercom_local.coordinator.VipEventListener", return_value=new_vip),
+            pytest.raises(RuntimeError, match="no answer"),
+        ):
+            await coord.async_start_video(by_user=True)
+
+        old_vip.stop_task.assert_awaited_once()
+        new_vip.start.assert_awaited_once()
+        assert coord._vip_listener is new_vip
+        assert states == [False, True]
+
+
+# ---------------------------------------------------------------------------
+# Registration renewal
+# ---------------------------------------------------------------------------
+
+
+class TestRegistrationRenewal:
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        now = {"t": 10_000.0}
+        fake = MagicMock(monotonic=lambda: now["t"], time=lambda: 1_800_000_000.0)
+        monkeypatch.setattr("custom_components.comelit_intercom_local.coordinator.time", fake)
+        return now
+
+    def _coord(self, *results):
+        coord = _make_coordinator(with_client=True)
+        coord._client.disconnect = AsyncMock()
+        coord._client.open_channel = AsyncMock()
+        coord._on_client_disconnect = MagicMock()
+        coord._vip_listener = MagicMock(renew_registration=AsyncMock(side_effect=results), init_ts=0x77)
+        return coord
+
+    async def _register(self, coord, accepted=True):
+        with patch(
+            "custom_components.comelit_intercom_local.coordinator.ctpp_init_sequence",
+            AsyncMock(return_value=accepted),
+        ) as init:
+            await coord._open_ctpp_channels(coord._client, coord._config)
+        assert init.await_args.kwargs["keep_rings"] is True
+
+    @pytest.mark.asyncio
+    async def test_renews_before_every_lease_ends(self, clock):
+        """Two days on one connection never leave more than an hour unrenewed."""
+        coord = self._coord(*[True] * 100)
+        await self._register(coord)
+        renew = coord._vip_listener.renew_registration
+        renewed_at = [clock["t"]]
+
+        for _ in range(2 * 24 * 120):  # one tick every 30 s
+            clock["t"] += 30
+            before = renew.await_count
+            await coord._renew_registration_if_due()
+            if renew.await_count > before:
+                renewed_at.append(clock["t"])
+
+        gaps = [b - a for a, b in zip(renewed_at, renewed_at[1:], strict=False)]
+        assert len(gaps) >= 48
+        assert max(gaps) < 3600
+        assert min(gaps) >= 3300
+        assert coord._ctpp_init_ts == 0x77
+        coord._client.disconnect.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_setup_is_retried_on_next_tick(self, clock):
+        coord = self._coord(True)
+        await self._register(coord, accepted=None)
+        clock["t"] += 30
+        await coord._renew_registration_if_due()
+        coord._vip_listener.renew_registration.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_failures_are_retried_then_reconnect_before_expiry(self, clock):
+        coord = self._coord(*[None, False, OSError("gone")] * 20)
+        await self._register(coord)
+        start = clock["t"]
+
+        while not coord._on_client_disconnect.called:
+            clock["t"] += 30
+            assert clock["t"] - start < 3600, "lease expired without a reconnect"
+            await coord._renew_registration_if_due()
+
+        assert coord._vip_listener.renew_registration.await_count >= 3
+        coord._client.disconnect.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_waits_while_video_is_active(self, clock):
+        coord = self._coord(True)
+        await self._register(coord)
+        clock["t"] += 4000
+        coord._video_session = MagicMock()
+        await coord._renew_registration_if_due()
+        coord._vip_listener.renew_registration.assert_not_awaited()
+
+        coord._video_session = None
+        await coord._renew_registration_if_due()
+        coord._vip_listener.renew_registration.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_video_start_waits_for_a_renewal_in_progress(self, clock):
+        coord = self._coord()
+        order: list[str] = []
+        renewing = asyncio.Event()
+        answer = asyncio.Event()
+
+        async def renew():
+            renewing.set()
+            await answer.wait()
+            order.append("renewed")
+            return True
+
+        coord._vip_listener.renew_registration = renew
+        coord._vip_listener.stop_task = AsyncMock(side_effect=lambda: order.append("listener paused"))
+        session = MagicMock(start=AsyncMock())
+
+        with patch("custom_components.comelit_intercom_local.coordinator.VideoCallSession", return_value=session):
+            renewal = asyncio.create_task(coord._renew_registration_if_due())
+            await renewing.wait()
+            video = asyncio.create_task(coord.async_start_video(by_user=True))
+            await asyncio.sleep(0)
+            answer.set()
+            await asyncio.gather(renewal, video)
+
+        assert order == ["renewed", "listener paused"]
+
+    @pytest.mark.asyncio
+    async def test_restart_button_registers_again(self, clock):
+        coord = self._coord()
+        await self._register(coord)
+        coord._vip_listener.stop = AsyncMock()
+        new_vip = MagicMock(start=AsyncMock(), renew_registration=AsyncMock(return_value=True), init_ts=0x88)
+        with patch("custom_components.comelit_intercom_local.coordinator.VipEventListener", return_value=new_vip):
+            await coord.async_restart_notifications()
+        new_vip.renew_registration.assert_awaited_once()
