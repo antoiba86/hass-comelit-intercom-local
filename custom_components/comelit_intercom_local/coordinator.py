@@ -19,7 +19,7 @@ from .channels import ChannelType
 from .client import IconaBridgeClient
 from .config_reader import get_device_config
 from .const import CONF_ENABLE_NOTIFICATIONS, DOMAIN, is_verbose_logging
-from .ctpp import ctpp_init_sequence
+from .ctpp import REGISTRATION_LEASE, ctpp_init_sequence
 from .door import open_door
 from .exceptions import ConnectionComelitError
 from .models import DeviceConfig, Door, PushEvent
@@ -47,6 +47,14 @@ class _VerboseFilter(logging.Filter):
 _LOGGER.addFilter(_VerboseFilter())
 
 UPDATE_INTERVAL = timedelta(seconds=30)
+
+# The device stops sending rings when the registration lease ends, without
+# closing the connection. Renew 5 minutes before that, as the Comelit app does.
+REGISTRATION_RENEW_AFTER = REGISTRATION_LEASE - 300
+# With no successful renewal by then, reconnect to get a new registration.
+REGISTRATION_GIVE_UP_AFTER = REGISTRATION_LEASE - 60
+REGISTRATION_RETRY_MIN = 30
+REGISTRATION_RETRY_MAX = 600
 
 
 class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
@@ -90,6 +98,13 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         # VIP listener needs it to derive outgoing ACK timestamps
         # (ack_ts = init_ts + 0x01010000, PCAP-verified).
         self._ctpp_init_ts: int = 0
+        # Monotonic times of the last registration and of the next renewal.
+        self._registered_at: float = 0.0
+        self._next_renewal: float = 0.0
+        self._renewal_failures: int = 0
+        # Held while a renewal waits for its answer. Video start takes it before
+        # pausing the VIP listener, which is what receives that answer.
+        self._renewal_lock: asyncio.Lock = asyncio.Lock()
         self._keepalive_task: asyncio.Task | None = None
         # Use an insertion-ordered dict to track callbacks (value is always None).
         # This avoids ValueError on removal and preserves iteration order.
@@ -139,15 +154,27 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         ctpp = await client.open_channel("CTPP", ChannelType.CTPP, extra_data=our_addr)
         await client.open_channel("CSPB", ChannelType.CSPB)
         ts = int(time.time()) & 0xFFFFFFFF
-        await ctpp_init_sequence(
+        started = time.monotonic()
+        accepted = await ctpp_init_sequence(
             client,
             ctpp,
             config.apt_address,
             config.apt_subaddress,
             our_addr,
             ts,
+            keep_rings=True,
         )
         self._ctpp_init_ts = ts
+        self._registered_at = started
+        self._renewal_failures = 0
+        if accepted:
+            self._next_renewal = started + REGISTRATION_RENEW_AFTER
+        else:
+            self._next_renewal = started
+            _LOGGER.warning(
+                "Device %s the registration for doorbell events — will retry",
+                "did not confirm" if accepted is None else "refused",
+            )
         if is_verbose_logging():
             _LOGGER.info(
                 "CTPP channels opened for VIP events (address=%s, ts=0x%08X)",
@@ -365,13 +392,62 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
                 _LOGGER.exception("Error in VIP state change callback")
 
     async def async_restart_notifications(self) -> None:
-        """Stop and restart the VIP event listener."""
+        """Restart the VIP event listener and register with the device again."""
         if self._vip_listener:
             with contextlib.suppress(Exception):
                 await self._vip_listener.stop()
             self._vip_listener = None
             await self._notify_vip_state_change()
         await self._ensure_vip_listener()
+        self._next_renewal = 0.0
+        await self._renew_registration_if_due()
+
+    async def _renew_registration_if_due(self) -> None:
+        """Renew the registration for doorbell events when its lease runs low.
+
+        Runs on every keepalive tick. While video is active the VIP listener is
+        paused, so a renewal that falls due then waits until video stops.
+        """
+        if time.monotonic() < self._next_renewal:
+            return
+        async with self._renewal_lock:
+            vip = self._vip_listener
+            client = self._client
+            if vip is None or client is None or not client.connected:
+                return
+            if self._video_session is not None or self._video_start_lock.locked():
+                return
+
+            started = time.monotonic()
+            try:
+                accepted = await vip.renew_registration()
+            except Exception:
+                _LOGGER.warning("Failed to send the registration renewal", exc_info=True)
+                accepted = None
+            self._ctpp_init_ts = vip.init_ts
+
+            if accepted:
+                self._registered_at = started
+                self._next_renewal = started + REGISTRATION_RENEW_AFTER
+                self._renewal_failures = 0
+                if is_verbose_logging():
+                    _LOGGER.info("Registration for doorbell events renewed")
+                return
+
+            self._renewal_failures += 1
+            delay = min(REGISTRATION_RETRY_MIN * 2 ** (self._renewal_failures - 1), REGISTRATION_RETRY_MAX)
+            give_up_at = self._registered_at + REGISTRATION_GIVE_UP_AFTER
+            self._next_renewal = min(started + delay, max(give_up_at, started))
+            _LOGGER.warning(
+                "Registration for doorbell events not renewed (attempt %d)",
+                self._renewal_failures,
+            )
+            if started < give_up_at:
+                return
+
+            _LOGGER.warning("Registration is about to expire — reconnecting")
+            await client.disconnect()
+            self._on_client_disconnect()
 
     def _on_push_event(self, event: PushEvent) -> None:
         """Dispatch a push event to all registered callbacks."""
@@ -386,8 +462,11 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
 
         Three paths depending on what CTPP channel is currently open:
 
-        1. Video active — send a single 0x1840/0x000D on the video CTPP channel
-           (PCAP-verified Android app behaviour; no new channel or 6-step sequence).
+        1. Video active and the door belongs to the panel being viewed — send a
+           single 0x1840/0x000D on the video CTPP channel (PCAP-verified Android
+           app behaviour; no new channel or 6-step sequence). That command only
+           reaches the panel in the call, so any other door or actuator uses
+           path 2, even during video.
         2. VIP listener has CTPP open (notifications ON, no video) — reuse it,
            fire OPEN_DOOR + CONFIRM directly (~30ms, no init overhead).
         3. No CTPP open (notifications OFF) — open a transient CTPP channel,
@@ -395,9 +474,10 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
         """
         if not self._config or not self._client:
             raise RuntimeError("Not connected")
-        if self._video_session and self._video_session.active:
+        entrance_addr = self._config.caller_address
+        on_viewed_panel = not door.is_actuator and door.apt_address == entrance_addr
+        if self._video_session and self._video_session.active and on_viewed_panel:
             our_addr = f"{self._config.apt_address}{self._config.apt_subaddress}"
-            entrance_addr = self._config.caller_address or our_addr
             await self._video_session.async_open_door_on_ctpp(
                 our_addr,
                 entrance_addr,
@@ -466,11 +546,12 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             # meant for the video session. The CTPP channel itself stays open
             # and will be reused by the video session directly (no rename needed).
             # The listener task restarts in async_stop_video via _ensure_vip_listener.
-            if self._vip_listener:
-                with contextlib.suppress(Exception):
-                    await self._vip_listener.stop_task()
-                self._vip_listener = None
-                await self._notify_vip_state_change()
+            async with self._renewal_lock:
+                if self._vip_listener:
+                    with contextlib.suppress(Exception):
+                        await self._vip_listener.stop_task()
+                    self._vip_listener = None
+                    await self._notify_vip_state_change()
 
             t0 = time.monotonic()
             if is_verbose_logging():
@@ -494,7 +575,13 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             # CTPP is in flight.  go2rtc's WebRTC path queries the URL
             # through a different code path and is not affected, so the
             # user-visible latency stays at ~3 s.
-            await session.start()
+            try:
+                await session.start()
+            except BaseException:
+                # No session to stop later, so async_stop_video would never
+                # bring the listener back and rings would be lost.
+                await self._ensure_vip_listener()
+                raise
             if is_verbose_logging():
                 _LOGGER.info("Video session ready in %.1fs", time.monotonic() - t0)
             self._video_session = session
@@ -573,6 +660,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             await asyncio.sleep(KEEPALIVE_INTERVAL)
             if not self._client or not self._client.connected or not self._config:
                 return
+            await self._renew_registration_if_due()
             try:
                 await asyncio.wait_for(
                     send_push_keepalive(self._client, self._config),
@@ -609,6 +697,7 @@ class ComelitLocalCoordinator(DataUpdateCoordinator[DeviceConfig]):
             )
             await vip.start()
             self._vip_listener = vip
+            await self._notify_vip_state_change()
             if is_verbose_logging():
                 _LOGGER.info("VIP event listener restarted")
         except Exception:

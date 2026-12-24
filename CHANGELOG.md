@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+**Bug fixes:**
+- **Fix: doorbell rings stopped arriving about an hour after connecting** — the registration with the intercom lasts 3600 s and was never renewed; the connection stayed up, so nothing looked wrong. It is now renewed after 55 minutes on the same connection, retried if the intercom does not confirm it, and followed by a reconnect if it is about to expire
+- **Fix: registration acknowledgement** — the ACK timestamp advances both sub-counters (`0x01010000`), as in every capture of the Comelit app. This reverts the change made in 0.1.4.5
+- **Fix: wrong door opened during video** — the in-call door command always opens the lock of the panel being viewed. Other doors and actuators now use their own command
+- **Fix: notifications stayed off after a failed video start** — the VIP listener is now restored
+- **Fix: false `missed_call` about 20 s into every ring** — `0x1840/0x0000` is an idle keepalive. `missed_call` now fires when the intercom ends the ring
+- **Fix: token in verbose logs** — tokens and passwords are hidden in the client's debug output
+
+**Changes:**
+- The Restart Notifications button now also registers with the intercom again
+
 ## 0.1.4.6
 
 **New features:**

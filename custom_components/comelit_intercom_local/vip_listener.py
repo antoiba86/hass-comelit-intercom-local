@@ -28,9 +28,9 @@ from collections.abc import Callable
 
 from .client import IconaBridgeClient
 from .const import is_verbose_logging
-from .ctpp import _VIP_ACK_TS_INCR
+from .ctpp import _VIP_ACK_TS_INCR, parse_registration_result
 from .models import DeviceConfig, PushEvent
-from .protocol import encode_call_response_ack
+from .protocol import encode_call_response_ack, encode_ctpp_init
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -49,7 +49,13 @@ ACTION_DOOR_OPENED = 0x0003  # Door opened (OUT_INITIATED, confirmed by testing)
 ACTION_OUT_ALERTING = 0x0004  # Outgoing call is ringing
 ACTION_CLOSED = 0x0005  # Call ended
 ACTION_CALL_TERMINATED = 0x000A  # Call terminated by far end (seen after video stop)
-ACTION_REGISTRATION_RENEWAL = 0x0010  # Device keepalive — must ACK with 0x1800+0x1820
+ACTION_REGISTRATION_RENEWAL = 0x0010  # REGISTER result — must ACK with 0x1800+0x1820
+
+# Message code (parsed as "flags") of the RELEASE that ends a call.
+MSG_CODE_RELEASE = 0x000E
+
+# Seconds to wait for the device to answer a registration renewal.
+RENEWAL_TIMEOUT = 10.0
 
 # Minimum message size: prefix(2) + timestamp(4) + action(2) = 8
 MIN_MSG_SIZE = 8
@@ -133,6 +139,11 @@ class VipEventListener:
         # renewal ts — using device_ts causes the device to reject the ACK).
         self._init_ts = init_ts
         self._ack_ts = (init_ts + _VIP_ACK_TS_INCR) & 0xFFFFFFFF
+        # (registration id, future) of the renewal waiting for its result.
+        self._pending_renewal: tuple[int, asyncio.Future[int]] | None = None
+        # Connection id (low 16 bits of the timestamp) of the ring in progress,
+        # used to recognise the RELEASE that ends it.
+        self._ring_conn_id: int | None = None
         self._task: asyncio.Task | None = None
         self._running = False
         # Timestamp of the last fired event per type — used to deduplicate
@@ -151,6 +162,49 @@ class VipEventListener:
         # Number of times the listener loop has restarted after an unhandled
         # exception — surface this for diagnostics.
         self.restart_count: int = 0
+
+    @property
+    def init_ts(self) -> int:
+        """Return the timestamp of the last registration sent on the channel."""
+        return self._init_ts
+
+    async def renew_registration(self, timeout: float = RENEWAL_TIMEOUT) -> bool | None:
+        """Register again on the open channel, as the Comelit app does.
+
+        The device only sends rings while the registration lease is valid, so
+        this has to run before the lease ends. The listener task must be
+        running: it receives the result and acknowledges it.
+
+        Returns True if the device accepted it, False if it refused it, None
+        if it did not answer in time.
+        """
+        init_ts = int(time.time()) & 0xFFFFFFFF
+        future: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        self._init_ts = init_ts
+        self._ack_ts = (init_ts + _VIP_ACK_TS_INCR) & 0xFFFFFFFF
+        self._pending_renewal = (init_ts & 0xFFFF, future)
+        try:
+            await self._client.send_binary(
+                self._channel,
+                encode_ctpp_init(self._config.apt_address, self._config.apt_subaddress, init_ts),
+            )
+            status = await asyncio.wait_for(future, timeout)
+        except TimeoutError:
+            return None
+        finally:
+            self._pending_renewal = None
+        if status != 0:
+            _LOGGER.warning("Device refused the registration renewal (status=0x%02X)", status)
+        return status == 0
+
+    def _resolve_renewal(self, data: bytes) -> None:
+        """Hand a REGISTER result to the renewal that is waiting for it."""
+        result = parse_registration_result(data)
+        if result is None or self._pending_renewal is None:
+            return
+        reg_id, future = self._pending_renewal
+        if result[0] == reg_id and not future.done():
+            future.set_result(result[1])
 
     async def start(self) -> None:
         """Attach to the existing CTPP channel and start the listener task.
@@ -309,11 +363,11 @@ class VipEventListener:
         if is_verbose_logging():
             _LOGGER.debug("VIP raw: %s", data.hex())
 
-        # 0x1860/0x0010 is the device's periodic registration renewal signal.
-        # The app must respond with ACK pair (0x1800 + 0x1820) or the device
-        # stops pushing VIP events (doorbell rings, door opens, etc.).
+        # 0x1860/0x0010 is the device's answer to a registration we sent.
+        # It must be ACKed with the pair (0x1800 + 0x1820) or it is resent.
         if prefix == PREFIX_VIP_EVENT and action == ACTION_REGISTRATION_RENEWAL:
             await self._send_renewal_ack(msg)
+            self._resolve_renewal(data)
             return
 
         # ACK call-init (0x18C0) messages so the device clears its alerting state.
@@ -380,12 +434,9 @@ class VipEventListener:
             _LOGGER.warning("VIP: failed to send event ACK", exc_info=True)
 
     async def _send_renewal_ack(self, msg: dict) -> None:
-        """Respond to device's periodic 0x1860/0x0010 registration renewal signal.
+        """Acknowledge a 0x1860/0x0010 registration result.
 
-        The device sends this message periodically to verify the client is still
-        listening. Without the ACK pair response it stops pushing VIP events.
-
-        Timestamp is `init_ts + 0x01010000` — see __init__ docstring.
+        Timestamp is `init_ts + 0x01010000` — see __init__.
         """
         apt_addr = self._config.apt_address
         apt_sub = self._config.apt_subaddress
@@ -413,6 +464,19 @@ class VipEventListener:
         prefix = msg["prefix"]
         action = msg["action"]
         addresses = msg["addresses"]
+        conn_id = msg["timestamp"] & 0xFFFF
+
+        # A RELEASE on the ring's own connection means the ring is over and
+        # nobody answered it from here.
+        if (
+            prefix in (PREFIX_VIDEO_EVENT, PREFIX_VIP_EVENT)
+            and action == ACTION_DOOR_OPENED
+            and msg.get("flags") == MSG_CODE_RELEASE
+            and conn_id == self._ring_conn_id
+        ):
+            self._ring_conn_id = None
+            self._fire_event("missed_call", addresses)
+            return
 
         # A 0x18C0 (call init) from the device means the device is initiating
         # a call to us — this IS the doorbell ring event.
@@ -423,6 +487,7 @@ class VipEventListener:
                     action,
                     addresses,
                 )
+            self._ring_conn_id = conn_id
             self._fire_event("ring", addresses)
             return
 
@@ -437,6 +502,7 @@ class VipEventListener:
                 )
             if action == ACTION_IN_ALERTING:
                 # IN_ALERTING: someone rang the doorbell
+                self._ring_conn_id = conn_id
                 self._fire_event("ring", addresses)
             elif action == ACTION_CONNECTED:
                 # CONNECTED: call was answered
@@ -478,9 +544,10 @@ class VipEventListener:
                     )
             return
 
-        # 0x1840/0x0000 = call ended without being answered = missed call.
+        # 0x1840/0x0000 is an empty keepalive the device sends after ~20 s
+        # without traffic on a call. It was already ACKed and says nothing
+        # about how the call ended.
         if prefix == PREFIX_VIDEO_EVENT and action == 0:
-            self._fire_event("missed_call", addresses)
             return
 
         # 0x1840 events are call-related but may be codec negotiation, config

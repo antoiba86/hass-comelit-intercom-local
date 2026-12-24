@@ -255,3 +255,27 @@ async def test_push_callback():
             await client._receive_task
         except asyncio.CancelledError:
             pass
+
+
+async def test_verbose_logs_never_contain_the_token(caplog, monkeypatch):
+    """Verbose logs get pasted into bug reports: no secrets, in text or in hex."""
+    monkeypatch.setattr("custom_components.comelit_intercom_local.client.is_verbose_logging", lambda: True)
+    caplog.set_level("DEBUG")
+    token = "0123456789abcdef0123456789abcdef"
+    client = IconaBridgeClient("127.0.0.1")
+    client._writer = FakeStreamWriter()
+    client._reader = FakeStreamReader()
+    client._reader.feed(_make_json_response(9, {"user-token": token, "mqtt": {"password": token}, "message": "access"}))
+
+    channel = MagicMock(is_open=True, server_channel_id=9, send_lock=asyncio.Lock())
+    channel.name = "UAUT"
+    task = asyncio.create_task(client.send_json(channel, {"message": "access", "user-token": token}))
+    await asyncio.sleep(0)
+    client._dispatch(*await client._read_packet())
+    await task
+
+    assert "access" in caplog.text  # still useful for debugging
+    assert token not in caplog.text
+    assert token.encode().hex(" ") not in caplog.text
+    # The device still gets the real token.
+    assert token.encode() in bytes(client._writer.data)

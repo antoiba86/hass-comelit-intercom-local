@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import re
 import socket
 import struct
 from collections.abc import Callable
@@ -31,6 +33,16 @@ _LOGGER = logging.getLogger(__name__)
 CONNECT_TIMEOUT = 10
 READ_TIMEOUT = 30
 IDLE_TIMEOUT = 45
+
+_SECRET_FIELDS = re.compile(
+    r'("[^"]*(?:token|passw|pwd|secret|credential)[^"]*"\s*:\s*)"(?:[^"\\]|\\.)*"',
+    re.IGNORECASE,
+)
+
+
+def _redact(text: str) -> str:
+    """Hide tokens and passwords in JSON text before it is logged."""
+    return _SECRET_FIELDS.sub(r'\1"***"', text)
 
 
 class IconaBridgeClient:
@@ -120,7 +132,12 @@ class IconaBridgeClient:
         if not self._writer:
             raise ConnectionComelitError("Not connected")
         if is_verbose_logging():
-            _LOGGER.debug(f"Writing {len(data)} bytes: {data.hex(' ')}")
+            # JSON is logged by send_json with secrets hidden; its hex dump
+            # would still contain them.
+            if is_json_body(data[HEADER_SIZE:]):
+                _LOGGER.debug("Writing %d bytes (JSON)", len(data))
+            else:
+                _LOGGER.debug("Writing %d bytes: %s", len(data), data.hex(" "))
         self._writer.write(data)
         try:
             await self._writer.drain()
@@ -143,7 +160,8 @@ class IconaBridgeClient:
         body = await self._reader.readexactly(body_length) if body_length > 0 else b""
         if is_verbose_logging():
             if is_json_body(body):
-                _LOGGER.debug("Read JSON body (%d bytes): %s", len(body), body.decode("utf-8", errors="replace")[:500])
+                text = _redact(body.decode("utf-8", errors="replace"))
+                _LOGGER.debug("Read JSON body (%d bytes): %s", len(body), text[:500])
             else:
                 _LOGGER.debug("Read binary body (%d bytes): %s", len(body), body.hex(" ")[:200])
         return request_id, body
@@ -318,7 +336,7 @@ class IconaBridgeClient:
             try:
                 msg = decode_json_body(body)
                 if is_verbose_logging():
-                    _LOGGER.debug("Unsolicited JSON on channel %d: %s", request_id, msg)
+                    _LOGGER.debug("Unsolicited JSON on channel %d: %s", request_id, _redact(json.dumps(msg)))
                 if self._push_callback:
                     self._push_callback(msg)
             except Exception:
@@ -413,7 +431,7 @@ class IconaBridgeClient:
                     "send_json on %s (server_channel_id=%d): %s",
                     channel.name,
                     channel.server_channel_id,
-                    msg,
+                    _redact(json.dumps(msg)),
                 )
 
             loop = asyncio.get_running_loop()

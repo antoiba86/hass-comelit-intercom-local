@@ -2,6 +2,11 @@
 
 All CTPP consumers (VIP listener, video session, standalone door open) use
 ctpp_init_sequence() so the registration handshake is implemented exactly once.
+
+The init message is a REGISTER request that asks the device for a lease of
+REGISTRATION_LEASE seconds. The device answers with a REGISTER result, and
+stops sending doorbell rings once the lease expires, even though the TCP
+connection stays up. The coordinator therefore has to renew it in time.
 """
 
 from __future__ import annotations
@@ -16,16 +21,43 @@ from .protocol import encode_call_response_ack, encode_ctpp_init
 
 _LOGGER = logging.getLogger(__name__)
 
-# Only the high sub-counter increments (byte[4] of the LE32 timestamp).
-# Used to compute the ACK timestamp offset for VIP CTPP channels (doorbell listener).
-# Note: video sessions use 0x01010000 (both sub-counters) — see video_call.py.
-_VIP_ACK_TS_INCR = 0x01000000
+# Offset from our init timestamp to the timestamp of the ACKs that follow it.
+# Both sub-counters advance: ours, because the init consumed one, and the
+# device's, because the result we acknowledge did. PCAP-verified in every
+# capture, e.g. init [56 b9 f0 d1] -> ACK [56 b9 f1 d2].
+_VIP_ACK_TS_INCR = 0x01010000
+
+# Lease requested by encode_ctpp_init (_CTPP_INIT_SEPARATOR, LE16 0x0E10).
+REGISTRATION_LEASE = 3600
 
 # Minimum response length: prefix(2) + timestamp(4) + action(2) = 8 bytes.
 _CTPP_RESPONSE_MIN_LEN = 8
 
-# Prefix for VIP event messages (device → client).
+_PREFIX_CALL_INIT = 0x18C0
 _PREFIX_VIP_EVENT = 0x1860
+
+# REGISTER result: 16-byte payload that starts with message code 0x0041.
+_REGISTER_RESULT_LEN = 0x0010
+_REGISTER_RESULT_CODE = 0x0041
+_REGISTER_RESULT_STATUS_OFFSET = 22
+
+# How many device-initiated calls to set aside while waiting for the result.
+_MAX_DEFERRED = 8
+
+
+def parse_registration_result(data: bytes) -> tuple[int, int] | None:
+    """Return (registration id, status) of a REGISTER result, or None.
+
+    Status 0 means accepted. The id echoes the one in our init message, which
+    is the low 16 bits of its timestamp.
+    """
+    if len(data) <= _REGISTER_RESULT_STATUS_OFFSET:
+        return None
+    prefix = struct.unpack_from("<H", data, 0)[0]
+    length, code = struct.unpack_from(">HH", data, 6)
+    if prefix != _PREFIX_VIP_EVENT or length != _REGISTER_RESULT_LEN or code != _REGISTER_RESULT_CODE:
+        return None
+    return struct.unpack_from("<H", data, 10)[0], data[_REGISTER_RESULT_STATUS_OFFSET]
 
 
 async def ctpp_init_sequence(
@@ -37,7 +69,8 @@ async def ctpp_init_sequence(
     timestamp: int | None = None,
     response_timeout: float = 5.0,
     send_ack: bool = True,
-) -> None:
+    keep_rings: bool = False,
+) -> bool | None:
     """CTPP handshake: init → drain 2 responses → optionally send ACK pair.
 
     The ACK pair (0x1800 + 0x1820) is required for VIP listener and video
@@ -53,18 +86,19 @@ async def ctpp_init_sequence(
         timestamp: LE32 timestamp to embed in the init message.
         response_timeout: seconds to wait for each device response.
         send_ack: send the ACK pair after draining responses (default True).
+        keep_rings: put a ring that arrives during the handshake back on the
+            channel for the VIP listener, instead of consuming it.
+
+    Returns:
+        True if the device accepted the registration, False if it refused it,
+        None if no result was seen.
     """
     init_payload = encode_ctpp_init(apt_addr, apt_sub, timestamp)
     await client.send_binary(channel, init_payload)
 
-    fast_ack_sent = await read_response_ctpp(
-        client,
-        channel,
-        response_timeout,
-        ack_config={"our_addr": our_addr, "apt_addr": apt_addr, "init_ts": timestamp},
-    )
+    accepted = await read_response_ctpp(client, channel, response_timeout, keep_rings=keep_rings)
 
-    if send_ack and not fast_ack_sent:
+    if send_ack:
         assert timestamp is not None
         ack_ts = (timestamp + _VIP_ACK_TS_INCR) & 0xFFFFFFFF
         await client.send_binary(channel, encode_call_response_ack(our_addr, apt_addr, ack_ts))
@@ -75,40 +109,52 @@ async def ctpp_init_sequence(
                 timestamp,
                 ack_ts,
             )
+    return accepted
 
 
 async def read_response_ctpp(
     client: IconaBridgeClient,
     channel: Channel,
     response_timeout: float = 5.0,
-    ack_config: dict | None = None,
-) -> bool:
+    keep_rings: bool = False,
+) -> bool | None:
     """Drain up to 2 device responses after CTPP init.
 
-    The device typically sends [0x1800 init ACK][0x1860 initial-burst renewal]
-    in quick succession. If a renewal (0x1860) is seen, send the ACK pair
-    immediately using init_ts + _VIP_ACK_TS_INCR (PCAP-verified: ACK timestamp
-    must be derived from our init timestamp, never from the device's timestamp).
+    The device typically sends [0x1800 init ACK][0x1860 REGISTER result] in
+    quick succession. A ring that is in progress can arrive in between
+    (PCAP-verified: only_notifications.pcap).
 
-    Returns True if the ACK pair was sent (caller must not send it again).
+    Returns True/False for an accepted/refused registration, None if no
+    result was among the responses.
     """
-    for i in range(2):
+    accepted: bool | None = None
+    deferred: list[bytes] = []
+    drained = 0
+    while drained < 2:
         resp = await client.read_response(channel, timeout=response_timeout)
         if resp and len(resp) >= _CTPP_RESPONSE_MIN_LEN:
             prefix = struct.unpack_from("<H", resp, 0)[0]
-            resp_ts = struct.unpack_from("<I", resp, 2)[0]
-            action = struct.unpack_from(">H", resp, 6)[0]
+            if keep_rings and prefix == _PREFIX_CALL_INIT and len(deferred) < _MAX_DEFERRED:
+                deferred.append(resp)
+                continue
+            drained += 1
+            result = parse_registration_result(resp)
+            if result is not None:
+                accepted = result[1] == 0
             if is_verbose_logging():
                 _LOGGER.debug(
                     "CTPP init response %d: %d bytes, prefix=0x%04X ts=0x%08X action=0x%04X",
-                    i + 1,
+                    drained,
                     len(resp),
                     prefix,
-                    resp_ts,
-                    action,
+                    struct.unpack_from("<I", resp, 2)[0],
+                    struct.unpack_from(">H", resp, 6)[0],
                 )
         else:
+            drained += 1
             if is_verbose_logging():
-                _LOGGER.debug("CTPP init response %d: no response (timeout)", i + 1)
+                _LOGGER.debug("CTPP init response %d: no response (timeout)", drained)
 
-    return False
+    for resp in deferred:
+        channel.response_queue.put_nowait(resp)
+    return accepted
